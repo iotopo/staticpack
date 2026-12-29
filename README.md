@@ -1,40 +1,42 @@
 # staticpack
 
-`staticpack` 将静态资源目录打包为一个可随机读取的归档文件。每个资源在包内单独保存为 gzip 成员，运行时可以直接把预压缩内容发给支持 gzip 的客户端，也可以流式解压后发送原始内容。
+**English** | [简体中文](README.zh-CN.md)
 
-打包和服务端读取使用相同的包格式。包内索引记录文件路径、偏移、压缩长度、原始长度和 MIME 类型。
+`staticpack` packs a directory of static assets into a seekable archive. Each asset is stored as an independent gzip member. At runtime, the precompressed data can be sent directly to clients that accept gzip, or streamed and decompressed for other clients.
 
-## 安装命令行工具
+The packer and server use the same archive format. Its index records each file's path, offset, compressed size, uncompressed size, and MIME type.
 
-安装最新版：
+## Install the command-line tool
+
+Install the latest version:
 
 ```sh
 go install github.com/iotopo/staticpack/cmd/staticpack@latest
 ```
 
-安装后可以用 `staticpack` 命令打包资源。也可以克隆仓库后从源码安装：
+You can also clone the repository and install from source:
 
 ```sh
 go install ./cmd/staticpack
 ```
 
-## 打包静态资源
+## Pack static assets
 
-将一个目录打包到指定文件：
+Pack a directory into a file:
 
 ```sh
 staticpack -src ./static -out ./static.pack
 ```
 
-输出文件必须放在源目录之外。工具会创建输出目录，并通过临时文件完成写入后再替换目标文件。
+The output file must be outside the source directory. The tool creates the output directory, writes to a temporary file, and then replaces the target file.
 
-也可以将指定目录下的每个直接子目录分别打包：
+You can also pack each immediate subdirectory under a root directory:
 
 ```sh
 staticpack -root ./dist/statics
 ```
 
-例如目录结构如下：
+For example, given this directory structure:
 
 ```text
 dist/statics/
@@ -43,19 +45,20 @@ dist/statics/
 └── visual/
 ```
 
-命令会生成 `dist/statics/alert.pack`、`dist/statics/iot.pack` 和 `dist/statics/visual.pack`。每个子目录的包文件生成在该子目录的同级位置。
+The command creates `dist/statics/alert.pack`, `dist/statics/iot.pack`, and `dist/statics/visual.pack`, alongside their corresponding source directories.
 
-可通过 `staticpack -h` 查看参数。`-root` 不能和 `-src` 或 `-out` 同时使用。
+Run `staticpack -h` to see all options. `-root` cannot be combined with `-src` or `-out`.
 
-## 在 Gin 中提供静态资源
+## Serve static assets with Gin
 
-下面示例将包嵌入 Go 程序，并把资源挂载到 `/console`：
+The following example embeds the pack in a Go program and mounts its assets at `/console`:
 
 ```go
 package api
 
 import (
 	"embed"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/iotopo/staticpack"
@@ -65,7 +68,12 @@ import (
 var staticFS embed.FS
 
 func registerStatic(router *gin.Engine) error {
-	archive, err := staticpack.Open(staticFS, "static.pack")
+	archive, err := staticpack.Open(
+		staticFS,
+		"static.pack",
+		staticpack.WithMaxStreams(64),
+		staticpack.WithStreamAcquireTimeout(2*time.Second),
+	)
 	if err != nil {
 		return err
 	}
@@ -75,25 +83,54 @@ func registerStatic(router *gin.Engine) error {
 }
 ```
 
-`static.pack` 必须与包含 `//go:embed` 的 Go 源文件处于同一目录，或者使用匹配的相对路径。应在路由开始处理请求前调用 `Open` 和 `Register`，并让返回的 `Archive` 在服务期间保持可用。
+`static.pack` must be in the same directory as the Go source file containing `//go:embed`, or match the relative path in the directive. Call `Open` and `Register` before the router starts handling requests, and keep the returned `Archive` available for the lifetime of the server.
 
-`Register(router, mountPrefix, registerRoot)` 会为归档中的文件和目录索引注册 GET、HEAD 路由。`mountPrefix` 为空时资源挂在站点根路径；例如 `/console` 会提供 `/console/index.html`、`/console/assets/...` 等归档路径。`registerRoot` 为 `true` 且归档含有 `index.html` 时，还会将 `/` 映射到该文件。
+`Register(router, mountPrefix, registerRoot)` registers GET and HEAD routes for files and directory indexes in the archive. With an empty `mountPrefix`, assets are served from the site root. For example, `/console` serves paths such as `/console/index.html` and `/console/assets/...`. If `registerRoot` is `true` and the archive contains `index.html`, `/` is also mapped to that file.
 
-如果应用需要把未知前端路由回退到 SPA 入口，可以在应用自己的 NoRoute 处理中调用：
+If your application needs to serve the SPA entry point for unknown frontend routes, call `Serve` from your own `NoRoute` handler:
 
 ```go
 archive.Serve(c, "index.html")
 ```
 
-## HTTP 与资源占用
+## HTTP behavior and resource usage
 
-- 客户端的 `Accept-Encoding` 支持 gzip 时，服务端直接流式发送包中已有的 gzip 成员，不会先解压再压缩。
-- 未协商 gzip 时，服务端使用流式解压发送原始内容。
-- 响应会带 `Vary: Accept-Encoding`，并保留已有的 `Vary` 值。
-- 单个文件不会被整体读入内存。归档索引在打开时读取，最大支持 16 MiB、最多 100,000 个文件。
-- 同一个 `Archive` 最多并行处理 32 个资源流；等待并发额度最多 10 秒，超时返回 HTTP 503。
-- 归档当前只支持 GET 和 HEAD。资源不在包内时返回 HTTP 404。
+- When the client's `Accept-Encoding` allows gzip, the server streams the gzip member stored in the pack without decompressing and recompressing it.
+- When gzip is not negotiated, the server streams the decompressed content.
+- Responses include `Vary: Accept-Encoding` and preserve existing `Vary` values.
+- Files are not loaded entirely into memory. The archive index is read when the archive is opened and is limited to 16 MiB and 100,000 files.
+- Each `Archive` handles up to 32 resource streams concurrently by default. Set a different limit with `staticpack.WithMaxStreams(n)`, where `n` must be greater than zero. Requests wait up to 10 seconds for a stream by default. Set a different wait limit with `staticpack.WithStreamAcquireTimeout(d)`, where `d` must be greater than zero. Requests that time out receive HTTP 503.
+- The archive currently serves GET and HEAD requests. A missing asset returns HTTP 404.
 
-## 包格式
+### What the stream limit affects
 
-包文件由固定标识、各文件独立的 gzip 数据、JSON 索引和尾部索引定位信息组成。文件数据按偏移随机读取，因此无需解压整个归档，也无需将所有资源载入内存。该格式由本模块的命令行工具生成，并由 `staticpack.Open` 读取。
+The stream limit is the number of resource responses that a single `Archive` instance can handle at the same time.
+
+- A `GET` request holds one stream until its response finishes.
+- A `HEAD` request does not use a stream.
+- For gzip responses, the server sends the compressed data already stored in the archive.
+- For non-gzip responses, the server decompresses while sending. These requests usually hold a stream longer and use more CPU.
+- Each `Archive` instance has its own limit; instances do not share stream slots.
+- When all streams are busy, new requests wait. A request receives HTTP 503 if it cannot get a stream before the wait timeout.
+
+### Choosing parameter values
+
+Start with the defaults: up to 32 concurrent streams and a wait of up to 10 seconds.
+
+- **Low-traffic services:** Keep the defaults.
+- **High static-asset concurrency:** If CPU, disk, and network capacity are available, raise `maxStreams` gradually, for example to 64 or 128.
+- **Many large files or clients that rarely accept gzip:** Requests hold streams longer, and non-gzip responses use more CPU. Consider lowering `maxStreams` to keep static requests from exhausting server resources.
+- **Wait timeout too short:** Traffic bursts are more likely to produce HTTP 503 responses.
+- **Wait timeout too long:** Requests can queue for a long time and keep connections occupied.
+
+Start with the defaults and adjust based on CPU usage, disk throughput, response latency, and the number of 503 responses. `maxStreams` controls how many requests can be served at once; `streamAcquireTimeout` controls how long a request can wait in the queue. Set both with your service's request timeout in mind.
+
+Runtime diagnostics use the `staticpack.Logger` interface. The default is `staticpack.NopLogger`, which discards messages. To enable or customize logging, pass a logger implementing `Errorf`, `Warningf`, `Infof`, and `Debugf` to `Open`:
+
+```go
+archive, err := staticpack.Open(staticFS, "static.pack", staticpack.WithLogger(logger))
+```
+
+## Archive format
+
+A pack file consists of a fixed signature, an independent gzip member for each file, a JSON index, and footer data locating the index. File data can be read by offset, so the full archive does not need to be decompressed or loaded into memory. The command-line tool in this module creates the format, and `staticpack.Open` reads it.

@@ -18,19 +18,18 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/sirupsen/logrus"
 	"golang.org/x/sync/semaphore"
 )
 
 const (
-	archiveMagic       = "TSPACK01"
-	footerMagic        = "TSPIDX01"
-	footerSize         = 24
-	formatVersion      = 1
-	maxIndexSize       = 16 << 20
-	maxFiles           = 100000
-	maxStreams         = 32
-	acquireStreamLimit = 10 * time.Second
+	archiveMagic                = "TSPACK01"
+	footerMagic                 = "TSPIDX01"
+	footerSize                  = 24
+	formatVersion               = 1
+	maxIndexSize                = 16 << 20
+	maxFiles                    = 100000
+	maxStreams                  = 32
+	defaultStreamAcquireTimeout = 10 * time.Second
 )
 
 type manifest struct {
@@ -49,14 +48,90 @@ type fileEntry struct {
 // Archive serves files from an embedded or filesystem-backed static pack.
 // The opened file stays alive for the lifetime of the archive.
 type Archive struct {
-	file    fs.File
-	reader  io.ReaderAt
-	entries map[string]fileEntry
-	streams *semaphore.Weighted
+	file                 fs.File
+	reader               io.ReaderAt
+	entries              map[string]fileEntry
+	streams              *semaphore.Weighted
+	streamAcquireTimeout time.Duration
+	logger               Logger
+}
+
+// Logger receives archive diagnostics. Implementations must be safe for
+// concurrent use. The interface is compatible with badger.Logger.
+type Logger interface {
+	Errorf(format string, args ...interface{})
+	Warningf(format string, args ...interface{})
+	Infof(format string, args ...interface{})
+	Debugf(format string, args ...interface{})
+}
+
+// NopLogger discards all log messages.
+type NopLogger struct{}
+
+func (NopLogger) Errorf(string, ...interface{})   {}
+func (NopLogger) Warningf(string, ...interface{}) {}
+func (NopLogger) Infof(string, ...interface{})    {}
+func (NopLogger) Debugf(string, ...interface{})   {}
+
+// OpenOption configures an Archive opened by Open.
+type OpenOption func(*openConfig) error
+
+type openConfig struct {
+	maxStreams           int64
+	streamAcquireTimeout time.Duration
+	logger               Logger
+}
+
+// WithMaxStreams sets the maximum number of resource streams handled
+// concurrently by an Archive. The value must be positive.
+func WithMaxStreams(maxStreams int64) OpenOption {
+	return func(config *openConfig) error {
+		if maxStreams <= 0 {
+			return fmt.Errorf("maxStreams must be positive: %d", maxStreams)
+		}
+		config.maxStreams = maxStreams
+		return nil
+	}
+}
+
+// WithStreamAcquireTimeout sets how long a request waits for a resource stream
+// slot before it is rejected. The value must be positive.
+func WithStreamAcquireTimeout(timeout time.Duration) OpenOption {
+	return func(config *openConfig) error {
+		if timeout <= 0 {
+			return fmt.Errorf("stream acquire timeout must be positive: %s", timeout)
+		}
+		config.streamAcquireTimeout = timeout
+		return nil
+	}
+}
+
+// WithLogger sets the logger used by an Archive. If omitted, Open uses NopLogger.
+func WithLogger(logger Logger) OpenOption {
+	return func(config *openConfig) error {
+		if logger == nil {
+			return errors.New("logger must not be nil")
+		}
+		config.logger = logger
+		return nil
+	}
 }
 
 // Open opens and validates the archive named by name in fsys.
-func Open(fsys fs.FS, name string) (*Archive, error) {
+func Open(fsys fs.FS, name string, options ...OpenOption) (*Archive, error) {
+	config := openConfig{
+		maxStreams:           maxStreams,
+		streamAcquireTimeout: defaultStreamAcquireTimeout,
+		logger:               NopLogger{},
+	}
+	for _, option := range options {
+		if option == nil {
+			return nil, errors.New("nil archive open option")
+		}
+		if err := option(&config); err != nil {
+			return nil, err
+		}
+	}
 	file, err := fsys.Open(name)
 	if err != nil {
 		return nil, err
@@ -135,10 +210,12 @@ func Open(fsys fs.FS, name string) (*Archive, error) {
 
 	closeOnError = false
 	return &Archive{
-		file:    file,
-		reader:  reader,
-		entries: entries,
-		streams: semaphore.NewWeighted(maxStreams),
+		file:                 file,
+		reader:               reader,
+		entries:              entries,
+		streams:              semaphore.NewWeighted(config.maxStreams),
+		streamAcquireTimeout: config.streamAcquireTimeout,
+		logger:               config.logger,
 	}, nil
 }
 
@@ -218,14 +295,14 @@ func (archive *Archive) Serve(c *gin.Context, name string) {
 	}
 
 	if c.Request.Method != http.MethodHead {
-		if err := acquireStream(c.Request.Context(), archive.streams, acquireStreamLimit); err != nil {
+		if err := acquireStream(c.Request.Context(), archive.streams, archive.streamAcquireTimeout); err != nil {
 			if errors.Is(err, context.DeadlineExceeded) {
-				logrus.WithError(err).WithField("path", name).Warn("timed out waiting for static resource stream")
+				archive.logger.Warningf("timed out waiting for static resource stream path=%q: %v", name, err)
 				c.AbortWithStatus(http.StatusServiceUnavailable)
 				return
 			}
 			if !errors.Is(err, context.Canceled) {
-				logrus.WithError(err).WithField("path", name).Error("failed waiting for static resource stream")
+				archive.logger.Errorf("failed waiting for static resource stream path=%q: %v", name, err)
 			}
 			return
 		}
@@ -251,18 +328,18 @@ func (archive *Archive) Serve(c *gin.Context, name string) {
 	c.Status(http.StatusOK)
 	if useGzip {
 		if _, err := io.CopyN(c.Writer, compressed, entry.CompressedSize); err != nil {
-			logrus.WithError(err).WithField("path", name).Error("failed to stream packed static resource")
+			archive.logger.Errorf("failed to stream packed static resource path=%q: %v", name, err)
 		}
 		return
 	}
 	reader, err := gzip.NewReader(compressed)
 	if err != nil {
-		logrus.WithError(err).WithField("path", name).Error("failed to open packed static resource")
+		archive.logger.Errorf("failed to open packed static resource path=%q: %v", name, err)
 		return
 	}
 	defer reader.Close()
 	if _, err := io.Copy(c.Writer, reader); err != nil {
-		logrus.WithError(err).WithField("path", name).Error("failed to stream packed static resource")
+		archive.logger.Errorf("failed to stream packed static resource path=%q: %v", name, err)
 	}
 }
 

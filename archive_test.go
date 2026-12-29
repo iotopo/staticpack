@@ -63,6 +63,104 @@ func TestArchiveRegisterAndServe(t *testing.T) {
 	}
 }
 
+func TestOpenWithMaxStreams(t *testing.T) {
+	archivePath := writeTestArchive(t, map[string]string{"index.html": "ok"})
+	archive, err := Open(os.DirFS(filepath.Dir(archivePath)), filepath.Base(archivePath), WithMaxStreams(7))
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	defer archive.file.Close()
+
+	if got := archive.streams.TryAcquire(7); !got {
+		t.Fatal("configured stream capacity does not allow 7 concurrent streams")
+	} else {
+		archive.streams.Release(7)
+	}
+	if got := archive.streams.TryAcquire(8); got {
+		archive.streams.Release(8)
+		t.Fatal("configured stream capacity unexpectedly allows 8 concurrent streams")
+	}
+}
+
+func TestOpenWithInvalidMaxStreams(t *testing.T) {
+	archivePath := writeTestArchive(t, map[string]string{"index.html": "ok"})
+	_, err := Open(os.DirFS(filepath.Dir(archivePath)), filepath.Base(archivePath), WithMaxStreams(0))
+	if err == nil {
+		t.Fatal("Open() error = nil, want invalid maxStreams error")
+	}
+}
+
+func TestOpenWithStreamAcquireTimeout(t *testing.T) {
+	archivePath := writeTestArchive(t, map[string]string{"index.html": "ok"})
+	archive, err := Open(
+		os.DirFS(filepath.Dir(archivePath)), filepath.Base(archivePath),
+		WithMaxStreams(1), WithStreamAcquireTimeout(5*time.Millisecond),
+	)
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	defer archive.file.Close()
+	if err := archive.streams.Acquire(context.Background(), 1); err != nil {
+		t.Fatalf("occupy stream slot: %v", err)
+	}
+	defer archive.streams.Release(1)
+
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	archive.Register(router, "", true)
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/", nil))
+	if response.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want %d", response.Code, http.StatusServiceUnavailable)
+	}
+}
+
+func TestOpenWithInvalidStreamAcquireTimeout(t *testing.T) {
+	archivePath := writeTestArchive(t, map[string]string{"index.html": "ok"})
+	_, err := Open(
+		os.DirFS(filepath.Dir(archivePath)), filepath.Base(archivePath),
+		WithStreamAcquireTimeout(0),
+	)
+	if err == nil {
+		t.Fatal("Open() error = nil, want invalid stream acquire timeout error")
+	}
+}
+
+func TestOpenWithLogger(t *testing.T) {
+	archivePath := writeTestArchive(t, map[string]string{"index.html": "ok"})
+	logger := &testLogger{}
+	archive, err := Open(
+		os.DirFS(filepath.Dir(archivePath)), filepath.Base(archivePath),
+		WithLogger(logger),
+	)
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	defer archive.file.Close()
+	if archive.logger != logger {
+		t.Fatal("Open() did not retain the configured logger")
+	}
+}
+
+func TestOpenUsesDefaultLogger(t *testing.T) {
+	archivePath := writeTestArchive(t, map[string]string{"index.html": "ok"})
+	archive, err := Open(os.DirFS(filepath.Dir(archivePath)), filepath.Base(archivePath))
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	defer archive.file.Close()
+	if _, ok := archive.logger.(NopLogger); !ok {
+		t.Fatalf("Open() logger = %T, want NopLogger", archive.logger)
+	}
+}
+
+type testLogger struct{}
+
+func (*testLogger) Errorf(string, ...interface{})   {}
+func (*testLogger) Warningf(string, ...interface{}) {}
+func (*testLogger) Infof(string, ...interface{})    {}
+func (*testLogger) Debugf(string, ...interface{})   {}
+
 func TestArchivePreservesPackedGzipRepresentation(t *testing.T) {
 	archivePath := writeTestArchive(t, map[string]string{
 		"index.html": "<html>packed home</html>",
